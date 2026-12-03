@@ -266,9 +266,13 @@ export class StatblockExporter extends HandlebarsApplicationMixin(ApplicationV2)
         const statParts = [];
         if (sys.difficulty) statParts.push(`Difficulty: ${sys.difficulty}`);
 
+        // The system stores a missing threshold as 0; statblocks write it as "None" ("5/None"),
+        // and a minion, which has neither, as a bare "None".
         const thresholds = sys.damageThresholds;
         if (thresholds?.major || thresholds?.severe) {
-            statParts.push(`Thresholds: ${thresholds.major || "?"}/${thresholds.severe || "?"}`);
+            statParts.push(`Thresholds: ${thresholds.major || "None"}/${thresholds.severe || "None"}`);
+        } else {
+            statParts.push("Thresholds: None");
         }
 
         if (sys.resources?.hitPoints?.max) statParts.push(`HP: ${sys.resources.hitPoints.max}`);
@@ -300,7 +304,9 @@ export class StatblockExporter extends HandlebarsApplicationMixin(ApplicationV2)
             // System 2.x moved the attack's HP damage from the `damage.parts` map into
             // `damage.main`. DHBaseAction.migrateData strips `parts` when the actor loads,
             // so a live actor never exposes it — reading `parts` here returned nothing.
-            const dmgStr = this._formatDamage(attack.damage?.main);
+            // Read the stored damage, not the prepared one: at half HP a horde's Horde effect swaps the
+            // prepared formula for "@system.typeData.hordeDamage", which is not a statblock value.
+            const dmgStr = this._formatDamage(actor._source.system.attack?.damage?.main);
             if (dmgStr) atkParts.push(dmgStr);
 
             if (atkParts.length > 0) {
@@ -552,32 +558,16 @@ export class StatblockExporter extends HandlebarsApplicationMixin(ApplicationV2)
             }
         }
 
-        // Starting Items (inventory.take - items the class always grants)
-        // DataModel resolves these into index entry objects with .name and .uuid
-        const takeList = this._toArray(sys.inventory?.take);
-        if (takeList.length > 0) {
-            const takeNames = takeList.map(e => (typeof e === "object" ? e.name : e)).filter(Boolean);
-            if (takeNames.length > 0) {
-                lines.push(`Starting Items: ${takeNames.join(", ")}`);
-            }
-        }
-
-        // Common Items Choice (inventory.choiceA - pick one consumable)
-        const choiceAList = this._toArray(sys.inventory?.choiceA);
-        if (choiceAList.length > 0) {
-            const choiceANames = choiceAList.map(e => (typeof e === "object" ? e.name : e)).filter(Boolean);
-            if (choiceANames.length > 0) {
-                lines.push(`Common Items Choice: ${choiceANames.join(" or ")}`);
-            }
-        }
-
-        // Class Items Choice (inventory.choiceB - pick one class-specific item)
-        const choiceBList = this._toArray(sys.inventory?.choiceB);
-        if (choiceBList.length > 0) {
-            const choiceBNames = choiceBList.map(e => (typeof e === "object" ? e.name : e)).filter(Boolean);
-            if (choiceBNames.length > 0) {
-                lines.push(`Class Items Choice: ${choiceBNames.join(" or ")}`);
-            }
+        // Inventory lists hold plain UUID strings (system 2.12), so resolve them through the class model.
+        const inventory = await sys.fetchInventoryChoices();
+        const inventoryLines = [
+            ["Starting Items", inventory.take, ", "],         // items the class always grants
+            ["Common Items Choice", inventory.choiceA, " or "], // pick one consumable
+            ["Class Items Choice", inventory.choiceB, " or "]   // pick one class-specific item
+        ];
+        for (const [label, docs, separator] of inventoryLines) {
+            const names = docs.filter(Boolean).map(d => d.name);
+            if (names.length > 0) lines.push(`${label}: ${names.join(separator)}`);
         }
 
         // Features - separated by type (hope vs class)
@@ -617,18 +607,13 @@ export class StatblockExporter extends HandlebarsApplicationMixin(ApplicationV2)
             }
         }
 
-        // Subclasses - resolve each and their nested features
-        // DataModel resolves these into index entry objects; use .uuid for full document lookup
-        const subclassList = this._toArray(sys.subclasses);
+        // Subclasses - a class does not store them; each subclass points back through system.linkedClass
+        const subclassList = await sys.fetchSubclasses();
         if (subclassList.length > 0) {
             lines.push("");
             lines.push("SUBCLASSES");
 
-            for (const subclassEntry of subclassList) {
-                const subclassUuid = (typeof subclassEntry === "object") ? subclassEntry.uuid : subclassEntry;
-                const subclass = await this._resolveItem(subclassUuid);
-                if (!subclass) continue;
-
+            for (const subclass of subclassList) {
                 lines.push("");
                 lines.push(subclass.name);
 
